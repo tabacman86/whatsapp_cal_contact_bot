@@ -1,422 +1,873 @@
 const SCRIPT_PROPERTIES = PropertiesService.getScriptProperties();
 
-const OPENAI_API_KEY = SCRIPT_PROPERTIES.getProperty('OPENAI_API_KEY');
-const CALENDAR_ID = SCRIPT_PROPERTIES.getProperty('CALENDAR_ID');
-const TWILIO_ACCOUNT_SID = SCRIPT_PROPERTIES.getProperty('TWILIO_ACCOUNT_SID');
-const TWILIO_AUTH_TOKEN = SCRIPT_PROPERTIES.getProperty('TWILIO_AUTH_TOKEN');
-const REPLY_TO_EMAIL = SCRIPT_PROPERTIES.getProperty('REPLY_TO_EMAIL');
-const FROM_WHATSAPP_NUMBER = SCRIPT_PROPERTIES.getProperty('TWILIO_WHASATPP_NUM');
+const CONFIG = {
+  timeZone: SCRIPT_PROPERTIES.getProperty('TIME_ZONE') || 'Asia/Jerusalem',
+  openAiModel: SCRIPT_PROPERTIES.getProperty('OPENAI_MODEL') || 'gpt-4o-mini',
+  defaultEventMinutes: 60,
+  pendingEventTtlSeconds: 10 * 60,
+  processedMessageTtlSeconds: 6 * 60 * 60,
+  duplicateWindowMinutes: 5,
+  maxImageBytes: 10 * 1024 * 1024
+};
+
+const REQUIRED_PROPERTIES = [
+  'OPENAI_API_KEY',
+  'CALENDAR_ID',
+  'TWILIO_ACCOUNT_SID',
+  'TWILIO_AUTH_TOKEN',
+  'TWILIO_WHATSAPP_NUM',
+  'ALLOWED_NUMBERS'
+];
+
+const EVENT_SCHEMA = {
+  name: 'calendar_event_intent',
+  strict: true,
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['intent', 'confidence', 'missingFields', 'event'],
+    properties: {
+      intent: {
+        type: 'string',
+        enum: ['create_event', 'not_an_event']
+      },
+      confidence: {
+        type: 'number',
+        minimum: 0,
+        maximum: 1
+      },
+      missingFields: {
+        type: 'array',
+        items: {
+          type: 'string',
+          enum: ['title', 'date', 'startTime']
+        }
+      },
+      event: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['title', 'description', 'date', 'startTime', 'endTime', 'location'],
+        properties: {
+          title: { type: 'string' },
+          description: { type: 'string' },
+          date: { type: 'string' },
+          startTime: { type: 'string' },
+          endTime: { type: 'string' },
+          location: { type: 'string' }
+        }
+      }
+    }
+  }
+};
+
+const CONTACT_SCHEMA = {
+  name: 'contact',
+  strict: true,
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['firstName', 'lastName', 'company', 'phoneNumber', 'email', 'label'],
+    properties: {
+      firstName: { type: 'string' },
+      lastName: { type: 'string' },
+      company: { type: 'string' },
+      phoneNumber: { type: 'string' },
+      email: { type: 'string' },
+      label: { type: 'string' }
+    }
+  }
+};
 
 function doPost(e) {
-  const from = e.parameter.From || '';
-  const ALLOWED_NUMBERS = [ 'whatsapp:+972xxxxxxxxx', 'whatsapp:+972xxxxxxxxxx'];
+  const params = e && e.parameter ? e.parameter : {};
+  const from = String(params.From || '').trim();
+  const messageSid = String(params.MessageSid || '').trim();
 
-  if (!ALLOWED_NUMBERS.includes(from)) {
-  sendWhatsAppReply(e.parameter.From , "my name is inigo montoya, you killed my father, prepare to die")
-  return
-  }
-
-
-  const numMedia = parseInt(e.parameter.NumMedia || '0', 10);
-  const mediaUrl = e.parameter.MediaUrl0;
-  const mediaType = e.parameter.MediaContentType0;
-
-  const body = (e.parameter.Body || '').trim();
-  // const from = e.parameter.From || '';
-  const now = new Date();
-  let reply;
-
-  if (body.toLowerCase().startsWith('add contact:')) {
-  reply = handleContactRequest(body.replace(/^add contact:/i, '').trim(), from);
-
-} else if (body) {
-  const structured = extractEventDataFromOpenAI(body, now);
-  
-  if (structured) {
-    // 🔍 Verify event validity using GPT
-    const isLegit = verifyEventWithGPT(structured);
-    if (isLegit) {
-      reply = handleCalendarStructured(structured);
-    } else {
-      reply = `🛑 זה לא נראה כמו פגישה אמיתית ליומן.\n\nנסה בסגנון:\n"ביום רביעי ב-14:00 פגישה עם רופא שיניים"`;
-    }
-  } else {
-    reply = `⛔ לא הבנתי כל כך. אפשר לשלוח שוב?\nדוגמה: "ביום חמישי ב-15:30 יש חיסון לילדים"`;
-  }
-
-} else if (numMedia > 0 && mediaType.startsWith("image/")) {
-  reply = handleImageMessageWithoutAuth(mediaUrl, mediaType, from);
-
-} else {
-  reply = `⛔ I couldn’t understand your message.\nTry:\n"Meeting with Dana on Friday at 10am"\nor send a photo of the invite.`;
-}
-
-  sendWhatsAppReply(from, reply);
-  return HtmlService.createHtmlOutput("OK");
-}
-
-function normalizeImageExtraction(output) {
   try {
-    if (!output || !output.date || !output.time || !output.title) {
-      throw new Error("Missing one or more required fields");
+    validateConfiguration();
+
+    if (!isAllowedSender(from)) {
+      logEvent('unauthorized_sender', { sender: hashForLog(from), messageSid: messageSid });
+      return webhookResponse();
     }
 
-    const start = new Date(`${output.date}T${output.time}:00+03:00`);
-    const end = new Date(start.getTime() + 60 * 60 * 1000); // +1 hour
+    if (messageSid && !claimMessage(messageSid)) {
+      logEvent('duplicate_webhook', { messageSid: messageSid });
+      return webhookResponse();
+    }
 
-    return {
-      title: output.title || "",
-      description: output.location ? `מיקום: ${output.location}` : "",
-      startDateTime: start.toISOString(),
-      endDateTime: end.toISOString()
-    };
-  } catch (e) {
-    Logger.log("Failed to normalize image extraction: " + e);
-    return null;
+    const reply = routeIncomingMessage(params, from);
+    if (reply) {
+      sendWhatsAppReply(from, reply);
+    }
+
+    logEvent('message_processed', {
+      messageSid: messageSid,
+      sender: hashForLog(from)
+    });
+  } catch (error) {
+    logError('webhook_failed', error, { messageSid: messageSid, sender: hashForLog(from) });
+    if (from && safeIsAllowedSender(from)) {
+      try {
+        sendWhatsAppReply(from, '⚠️ אירעה שגיאה זמנית. אפשר לנסות שוב בעוד כמה דקות.');
+      } catch (replyError) {
+        logError('error_reply_failed', replyError);
+      }
+    }
   }
+
+  return webhookResponse();
 }
 
-function handleImageMessageWithoutAuth(mediaUrl, mediaType, from) {
+function routeIncomingMessage(params, from) {
+  const body = String(params.Body || '').trim();
+  const command = body.toLowerCase();
+
+  if (isConfirmationCommand(command)) {
+    return confirmPendingEvent(from);
+  }
+
+  if (isCancelCommand(command)) {
+    return cancelPendingEvent(from);
+  }
+
+  if (command === 'help' || command === 'עזרה') {
+    return helpMessage();
+  }
+
+  if (command.startsWith('add contact:') || command.startsWith('הוסף איש קשר:')) {
+    return handleContactRequest(
+      body.replace(/^add contact:/i, '').replace(/^הוסף איש קשר:/, '').trim()
+    );
+  }
+
+  const numMedia = parseInt(params.NumMedia || '0', 10);
+  const mediaType = String(params.MediaContentType0 || '');
+  const mediaUrl = String(params.MediaUrl0 || '');
+
+  if (numMedia > 0 && mediaType.startsWith('image/') && mediaUrl) {
+    return handleImageMessage(mediaUrl, mediaType, body, from);
+  }
+
+  if (body) {
+    return handleTextEventRequest(body, from);
+  }
+
+  return helpMessage();
+}
+
+function handleTextEventRequest(body, from) {
+  const extracted = extractEventData(body, null, null);
+  return preparePendingEvent(extracted, from);
+}
+
+function handleImageMessage(mediaUrl, mediaType, caption, from) {
   try {
-    const response = UrlFetchApp.fetch(mediaUrl, {
-      muteHttpExceptions: true
-    });
+    const response = fetchTwilioMedia(mediaUrl);
+    const responseCode = response.getResponseCode();
 
-    if (response.getResponseCode() !== 200 || !mediaType.startsWith("image/")) {
-      Logger.log("❌ Invalid media: " + response.getContentText());
-      return `⚠️ לא הצלחתי להוריד את התמונה.`;
+    if (responseCode < 200 || responseCode >= 300) {
+      logEvent('media_download_failed', { responseCode: responseCode });
+      return '⚠️ לא הצלחתי להוריד את התמונה.';
     }
 
-    const imageBlob = response.getBlob();
-    const base64Image = Utilities.base64Encode(imageBlob.getBytes());
-
-    const prompt = `המשימה שלך היא לקרוא הזמנה מאוירת בעברית מתוך תמונה, ולחלץ ממנה נתונים רלוונטיים לאירוע בלוח שנה.
-
-אנא החזר את המידע בפורמט JSON, כך:
-
-{
-  "title": "שם האירוע, למשל: יום הולדת לאיתן",
-  "date": "YYYY-MM-DD",
-  "time": "HH:MM",
-  "location": "מקום האירוע"
-}
-
-אם חלק מהפרטים חסרים — החזר מפתח ריק ("").
-
-אל תוסיף טקסט אחר — רק את האובייקט JSON.`;
-
-    const visionResponse = UrlFetchApp.fetch("https://api.openai.com/v1/chat/completions", {
-      method: "post",
-      contentType: "application/json",
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`
-      },
-      payload: JSON.stringify({
-        model: "gpt-4o",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: prompt },
-              { type: "image_url", image_url: { url: `data:${mediaType};base64,${base64Image}` } }
-            ]
-          }
-        ],
-        max_tokens: 1000
-      })
-    });
-
-    const visionResult = JSON.parse(visionResponse.getContentText());
-    const reply = visionResult.choices[0].message.content.trim();
-    // Try to extract JSON from GPT reply
-    const jsonBlock = reply.match(/\{[\s\S]*\}/);
-    if (!jsonBlock || !jsonBlock[0]) {
-      Logger.log("No JSON found in GPT response");
-      return `⚠️ לא הצלחתי להבין את התמונה.\n\nהתוצאה הייתה:\n${reply}`;
+    const blob = response.getBlob();
+    const bytes = blob.getBytes();
+    if (bytes.length > CONFIG.maxImageBytes) {
+      return '⚠️ התמונה גדולה מדי. אפשר לשלוח תמונה קטנה מ־10MB.';
     }
 
-    let extracted;
-    try {
-      extracted = JSON.parse(jsonBlock[0]);
-    } catch (e) {
-      Logger.log("⚠️ JSON parse error: " + e);
-      return `⚠️ לא הצלחתי לנתח את התמונה. ייתכן שהמבנה לא תקין.\n\nשגיאה: ${e}`;
-    }
-
-    // Ensure required fields
-    if (!extracted.title || !extracted.date || !extracted.time) {
-      Logger.log("⚠️ Missing required fields in GPT result: " + JSON.stringify(extracted));
-      return `⚠️ התמונה לא כללה פרטים מספיקים. נסה לשלוח שוב או להשתמש בטקסט.`;
-    }
-
-    // Convert to full calendar format
-    const structured = normalizeImageExtraction(extracted);
-    return handleCalendarStructured(structured);
-
-  } catch (err) {
-    Logger.log("📸 OCR error: " + err);
-    return `⚠️ לא הצלחתי להבין את התמונה.\n\nשגיאה:\n${err.message}`;
+    const base64Image = Utilities.base64Encode(bytes);
+    const extracted = extractEventData(
+      caption || 'חלץ את האירוע מההזמנה שבתמונה.',
+      base64Image,
+      mediaType
+    );
+    return preparePendingEvent(extracted, from);
+  } catch (error) {
+    logError('image_processing_failed', error);
+    return '⚠️ לא הצלחתי להבין את התמונה. אפשר לנסות שוב או לשלוח את הפרטים בטקסט.';
   }
 }
 
-function extractEventDataFromOpenAI(text, referenceDate) {
-  const referenceDateStr = Utilities.formatDate(referenceDate, Session.getScriptTimeZone(), "yyyy-MM-dd");
-  const systemPrompt = `אתה עוזר שממיר הודעות בעברית על פגישות לאירועים בלוח שנה.
-היום הוא: ${referenceDateStr}
-פרש תאריכים יחסיים כמו "שישי הבא", "מחר", וכו' בהתאם לתאריך הזה.
+function preparePendingEvent(extraction, from) {
+  if (!extraction || extraction.intent !== 'create_event' || extraction.confidence < 0.65) {
+    return '⛔ לא זיהיתי אירוע ברור. לדוגמה: "פגישה עם דנה ביום חמישי ב־15:30".';
+  }
 
-אם ההודעה לא כוללת שעת התחלה ברורה — אל תנחש שעה. החזר את המילה: null
+  if (extraction.missingFields.length > 0) {
+    return missingFieldsMessage(extraction.missingFields);
+  }
 
-אם ההודעה כן מתארת פגישה אמיתית, החזר תשובה כ-JSON בפורמט הבא:
-{
-  "title": "string",
-  "description": "string",
-  "startDateTime": "YYYY-MM-DDTHH:MM:SS+03:00",
-  "endDateTime": "YYYY-MM-DDTHH:MM:SS+03:00"
+  let eventData;
+  try {
+    eventData = normalizeAndValidateEvent(extraction.event);
+  } catch (error) {
+    logError('event_validation_failed', error);
+    return '⛔ פרטי האירוע אינם תקינים או חסרים. נא לציין תאריך ושעת התחלה ברורים.';
+  }
+
+  storePendingEvent(from, eventData);
+  return formatEventConfirmation(eventData);
 }
 
-חזור רק על האובייקט JSON או על null, ללא טקסט נוסף.
+function confirmPendingEvent(from) {
+  const pending = getPendingEvent(from);
+  if (!pending) {
+    return 'אין אירוע שממתין לאישור. אפשר לשלוח אירוע חדש.';
+  }
 
-ההודעה:
-"${text}"`;
+  try {
+    const existing = findDuplicateEvent(pending);
+    if (existing) {
+      deletePendingEvent(from);
+      return `ℹ️ האירוע "${pending.title}" כבר קיים ביומן. לא נוצר עותק נוסף.`;
+    }
 
+    createCalendarEvent(pending);
+    deletePendingEvent(from);
+    return `✅ האירוע "${pending.title}" נוסף ליומן בהצלחה.`;
+  } catch (error) {
+    logError('calendar_create_failed', error);
+    return '⚠️ לא הצלחתי להוסיף את האירוע ליומן. האירוע עדיין ממתין לאישור, ואפשר לנסות שוב.';
+  }
+}
+
+function cancelPendingEvent(from) {
+  if (!getPendingEvent(from)) {
+    return 'אין אירוע שממתין לביטול.';
+  }
+
+  deletePendingEvent(from);
+  return '🗑️ האירוע בוטל ולא נוסף ליומן.';
+}
+
+function extractEventData(text, base64Image, mediaType) {
+  const referenceDate = Utilities.formatDate(new Date(), CONFIG.timeZone, 'yyyy-MM-dd');
+  const instructions = [
+    'Extract a calendar event from the user message or invitation image.',
+    `The reference date is ${referenceDate} and the IANA timezone is ${CONFIG.timeZone}.`,
+    'Interpret relative Hebrew and English dates using that reference date.',
+    'Do not invent a date or start time. Put missing required fields in missingFields.',
+    'Use date format YYYY-MM-DD and time format HH:mm.',
+    'If no end time is provided, return an empty endTime.',
+    'Classify ordinary conversation, questions, and jokes as not_an_event.',
+    'Keep the event title concise. Preserve useful notes in description.'
+  ].join('\n');
+
+  const userContent = [{ type: 'text', text: text }];
+  if (base64Image && mediaType) {
+    userContent.push({
+      type: 'image_url',
+      image_url: {
+        url: `data:${mediaType};base64,${base64Image}`,
+        detail: 'high'
+      }
+    });
+  }
+
+  return callOpenAiStructured([
+    { role: 'system', content: instructions },
+    { role: 'user', content: userContent }
+  ], EVENT_SCHEMA);
+}
+
+function callOpenAiStructured(messages, schema) {
+  const apiKey = getRequiredProperty('OPENAI_API_KEY');
   const payload = {
-    model: "gpt-4o",
-    messages: [{ role: "system", content: systemPrompt}, { role: "user", content: text}],
-    temperature: 0.2
+    model: CONFIG.openAiModel,
+    messages: messages,
+    response_format: {
+      type: 'json_schema',
+      json_schema: schema
+    }
   };
 
-  try {
-    const response = UrlFetchApp.fetch("https://api.openai.com/v1/chat/completions", {
-      method: "post",
-      contentType: "application/json",
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`
-      },
-      payload: JSON.stringify(payload)
-    });
+  const response = fetchWithRetry('https://api.openai.com/v1/chat/completions', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      Authorization: `Bearer ${apiKey}`
+    },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  }, 3);
 
-    const json = JSON.parse(response.getContentText());
-    const reply = json.choices[0].message.content;
-
-    return JSON.parse(reply);
-  } catch (e) {
-    Logger.log("Failed to parse GPT response: " + e);
-    return null;
+  const responseCode = response.getResponseCode();
+  const responseText = response.getContentText();
+  if (responseCode < 200 || responseCode >= 300) {
+    throw new Error(`OpenAI request failed (${responseCode}): ${truncateForLog(responseText)}`);
   }
+
+  const result = JSON.parse(responseText);
+  const choice = result.choices && result.choices[0];
+  const message = choice && choice.message;
+  if (!message || !message.content) {
+    throw new Error('OpenAI returned no structured content.');
+  }
+
+  return JSON.parse(message.content);
 }
 
-function handleCalendarStructured(structured) {
+function normalizeAndValidateEvent(rawEvent) {
+  const title = sanitizeText(rawEvent.title, 160);
+  const description = sanitizeText(rawEvent.description, 2000);
+  const location = sanitizeText(rawEvent.location, 300);
+  const date = String(rawEvent.date || '').trim();
+  const startTime = String(rawEvent.startTime || '').trim();
+  const endTime = String(rawEvent.endTime || '').trim();
 
-  try {
-    createCalendarEvent(structured);
-    // sendConfirmationEmail(structured);
-    return `✅ האירוע \"${structured.title}\" נוסף ליומן בהצלחה!`;
-  } catch (err) {
-    Logger.log(err);
-    return `⚠️ הייתה שגיאה בעת הוספת האירוע ליומן. נסה שוב מאוחר יותר.`;
+  if (!title || !isValidDatePart(date) || !isValidTimePart(startTime)) {
+    throw new Error('Missing or invalid event fields.');
   }
-}
 
-function verifyEventWithGPT(structured) {
-  const systemPrompt = `
-אתה מקבל אובייקט שמייצג אירוע בלוח שנה, ומטרתך להחליט האם מדובר בפגישה או תזכורת אמיתית שמתאימה להוספה ליומן.
+  const start = parseLocalDateTime(date, startTime);
+  const end = endTime
+    ? parseLocalDateTime(date, endTime)
+    : new Date(start.getTime() + CONFIG.defaultEventMinutes * 60 * 1000);
 
-החזר רק את המילה:
-- true — אם מדובר באירוע ממשי כמו פגישה, תור, טיסה, חיסון, יום הולדת, פגישה עם מישהו וכו'.
-- false — אם הטקסט נראה כמו שאלה, בקשה כללית, בדיחה, שיחה כללית, מילה בודדת, או משהו שאינו דורש תזכורת ביומן.
+  if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+    throw new Error('Invalid event date.');
+  }
 
-דוגמאות חוקיות:
-- "קבע פגישה מחר ב9:00 עם מורן בבית"
-- "ביום שלישי ב-14:00 יש חיסון לילדים"
-- "ארוחת ערב אצל ההורים בשבת"
+  if (end <= start) {
+    throw new Error('Event end must be after its start.');
+  }
 
-דוגמאות לא חוקיות:
-- "מה דעתך על מתכון?"
-- "מישהו יודע איך לסדר את המדפסת?"
-- "חחח מצחיק"
+  const durationHours = (end.getTime() - start.getTime()) / (60 * 60 * 1000);
+  if (durationHours > 24) {
+    throw new Error('Timed events cannot exceed 24 hours.');
+  }
 
-הייה מאוד ברור. החזר רק: true או false.
-`;
+  const maxFuture = new Date();
+  maxFuture.setFullYear(maxFuture.getFullYear() + 5);
+  if (start > maxFuture) {
+    throw new Error('Event is too far in the future.');
+  }
 
-  const userPrompt = `האירוע:
-${JSON.stringify(structured, null, 2)}
-
-האם מדובר באירוע מתאים ליומן?`;
-
-  const payload = {
-    model: "gpt-3.5-turbo",
-    temperature: 0,
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt }
-    ]
+  return {
+    title: title,
+    description: description,
+    location: location,
+    startDateTime: start.toISOString(),
+    endDateTime: end.toISOString()
   };
-
-  try {
-    const response = UrlFetchApp.fetch("https://api.openai.com/v1/chat/completions", {
-      method: "post",
-      contentType: "application/json",
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`
-      },
-      payload: JSON.stringify(payload)
-    });
-
-    const json = JSON.parse(response.getContentText());
-    const reply = json.choices[0].message.content.trim().toLowerCase();
-
-    return reply.includes("true");
-  } catch (err) {
-    Logger.log("Failed GPT event validation: " + err);
-    return true; // fallback safe
-  }
 }
 
+function parseLocalDateTime(date, time) {
+  const parsed = new Date(`${date}T${time}:00${getTimeZoneOffset(date, time)}`);
+  const roundTrip = Utilities.formatDate(parsed, CONFIG.timeZone, 'yyyy-MM-dd HH:mm');
+  if (roundTrip !== `${date} ${time}`) {
+    throw new Error('The local date/time does not exist in the configured timezone.');
+  }
+  return parsed;
+}
+
+function getTimeZoneOffset(date, time) {
+  const approximateUtc = new Date(`${date}T${time}:00Z`);
+  return Utilities.formatDate(approximateUtc, CONFIG.timeZone, 'XXX');
+}
 
 function createCalendarEvent(data) {
-  const start = new Date(data.startDateTime);
-  const end = new Date(data.endDateTime);
-
-  if (start >= end) {
-    throw new Error("זמן התחלה לא תקין – האירוע לא נוסף.");
+  const calendar = CalendarApp.getCalendarById(getRequiredProperty('CALENDAR_ID'));
+  if (!calendar) {
+    throw new Error('Configured calendar was not found.');
   }
 
-  return CalendarApp.getCalendarById(CALENDAR_ID).createEvent(data.title, start, end, {
-    description: data.description
-  });
-}
-
-function sendConfirmationEmail(eventData) {
-  const subject = `✅ אירוע נוסף: ${eventData.title}`;
-  const body = `
-נוסף אירוע חדש ליומן:
-
-כותרת: ${eventData.title}
-מתחיל: ${eventData.startDateTime}
-מסתיים: ${eventData.endDateTime}
-  `;
-  MailApp.sendEmail(REPLY_TO_EMAIL, subject, body);
-}
-
-function sendWhatsAppReply(to, message) {
-  const payload = {
-    To: to,
-    From: FROM_WHATSAPP_NUMBER,
-    Body: message
-  };
-
-  const options = {
-    method: "post",
-    payload: payload,
-    headers: {
-      Authorization: "Basic " + Utilities.base64Encode(TWILIO_ACCOUNT_SID + ":" + TWILIO_AUTH_TOKEN)
+  return calendar.createEvent(
+    data.title,
+    new Date(data.startDateTime),
+    new Date(data.endDateTime),
+    {
+      description: data.description,
+      location: data.location
     }
-  };
-
-  UrlFetchApp.fetch(`https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`, options);
+  );
 }
 
-// 👤 CONTACT BOT LOGIC
-function handleContactRequest(message, from) {
-  const structured = extractContactFromOpenAI(message);
-  if (!structured || !structured.firstName || !structured.lastName || !structured.phoneNumber) {
-    return `❌ I couldn't understand the contact info.\n\nUse:\n"Add Contact: First Last, +972..., email, company, label"\nCompany/email/label are optional.`;
+function findDuplicateEvent(data) {
+  const calendar = CalendarApp.getCalendarById(getRequiredProperty('CALENDAR_ID'));
+  if (!calendar) {
+    throw new Error('Configured calendar was not found.');
+  }
+
+  const start = new Date(data.startDateTime);
+  const windowMs = CONFIG.duplicateWindowMinutes * 60 * 1000;
+  const events = calendar.getEvents(
+    new Date(start.getTime() - windowMs),
+    new Date(start.getTime() + windowMs)
+  );
+
+  const normalizedTitle = normalizeComparableText(data.title);
+  return events.find(function(event) {
+    return normalizeComparableText(event.getTitle()) === normalizedTitle &&
+      Math.abs(event.getStartTime().getTime() - start.getTime()) <= windowMs;
+  }) || null;
+}
+
+function formatEventConfirmation(eventData) {
+  const start = new Date(eventData.startDateTime);
+  const end = new Date(eventData.endDateTime);
+  const date = Utilities.formatDate(start, CONFIG.timeZone, 'dd/MM/yyyy');
+  const startTime = Utilities.formatDate(start, CONFIG.timeZone, 'HH:mm');
+  const endTime = Utilities.formatDate(end, CONFIG.timeZone, 'HH:mm');
+  const location = eventData.location ? `\n📍 ${eventData.location}` : '';
+
+  return [
+    `להוסיף את "${eventData.title}" ליומן?`,
+    `📅 ${date}`,
+    `🕐 ${startTime}–${endTime}${location}`,
+    '',
+    'השב/י כן או YES לאישור, לא או CANCEL לביטול.'
+  ].join('\n');
+}
+
+function handleContactRequest(message) {
+  if (!message) {
+    return contactHelpMessage();
   }
 
   try {
-    createContact(structured);
-    return `✅ Contact "${structured.firstName} ${structured.lastName}" created successfully!`;
-  } catch (err) {
-    Logger.log(err);
-    return `⚠️ Failed to create contact. Please try again.\nError: ${err.message}`;
+    const contact = extractContactFromOpenAI(message);
+    const validation = validateAndNormalizeContact(contact);
+    if (!validation.valid) {
+      return `${contactHelpMessage()}\n\nבעיה: ${validation.error}`;
+    }
+
+    const existing = findExistingContact(validation.contact);
+    if (existing) {
+      return `ℹ️ איש הקשר "${displayContactName(validation.contact)}" כבר קיים.`;
+    }
+
+    const result = createContact(validation.contact);
+    if (result.groupAssignmentFailed) {
+      return `✅ איש הקשר "${displayContactName(validation.contact)}" נוצר, אך לא נוסף לתווית.`;
+    }
+    return `✅ איש הקשר "${displayContactName(validation.contact)}" נוצר בהצלחה.`;
+  } catch (error) {
+    logError('contact_create_failed', error);
+    return '⚠️ לא הצלחתי ליצור את איש הקשר. נא לבדוק את הפרטים ולנסות שוב.';
   }
 }
 
 function extractContactFromOpenAI(message) {
-  const prompt = `
-You are a helpful assistant that extracts contact information from a user's English message.
-Return a JSON object with the following fields:
-{
-  "firstName": "string",
-  "lastName": "string",
-  "company": "string",
-  "phoneNumber": "string",
-  "email": "string",
-  "label": "string"
+  return callOpenAiStructured([
+    {
+      role: 'system',
+      content: [
+        'Extract contact information from Hebrew or English text.',
+        'Do not invent missing values.',
+        'Keep phone numbers in international format when a country code is supplied.'
+      ].join('\n')
+    },
+    { role: 'user', content: message }
+  ], CONTACT_SCHEMA);
 }
-If any field is missing, return it as an empty string. Return only the JSON object.
 
-Message: "${message}"
-`;
+function validateAndNormalizeContact(rawContact) {
+  if (!rawContact) {
+    return { valid: false, error: 'לא נמצאו פרטים.' };
+  }
 
-  const payload = {
-    model: "gpt-3.5-turbo",
-    messages: [{ role: "user", content: prompt }],
-    temperature: 0.2
+  const contact = {
+    firstName: sanitizeText(rawContact.firstName, 100),
+    lastName: sanitizeText(rawContact.lastName, 100),
+    company: sanitizeText(rawContact.company, 200),
+    phoneNumber: normalizePhoneNumber(rawContact.phoneNumber),
+    email: String(rawContact.email || '').trim().toLowerCase(),
+    label: sanitizeText(rawContact.label, 100)
   };
 
-  try {
-    const response = UrlFetchApp.fetch("https://api.openai.com/v1/chat/completions", {
-      method: "post",
-      contentType: "application/json",
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`
-      },
-      payload: JSON.stringify(payload)
+  if (!contact.firstName && !contact.lastName) {
+    return { valid: false, error: 'חסר שם.' };
+  }
+
+  if (!contact.phoneNumber) {
+    return { valid: false, error: 'מספר הטלפון אינו תקין.' };
+  }
+
+  if (contact.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact.email)) {
+    return { valid: false, error: 'כתובת האימייל אינה תקינה.' };
+  }
+
+  return { valid: true, contact: contact };
+}
+
+function normalizePhoneNumber(value) {
+  const raw = String(value || '').trim();
+  if (!raw) {
+    return '';
+  }
+
+  let normalized = raw.replace(/[^\d+]/g, '');
+  if (normalized.startsWith('00')) {
+    normalized = '+' + normalized.substring(2);
+  }
+
+  if (!normalized.startsWith('+')) {
+    const defaultCountryCode = SCRIPT_PROPERTIES.getProperty('DEFAULT_COUNTRY_CODE') || '+972';
+    normalized = normalized.replace(/^0/, '');
+    normalized = defaultCountryCode + normalized;
+  }
+
+  return /^\+[1-9]\d{7,14}$/.test(normalized) ? normalized : '';
+}
+
+function findExistingContact(contact) {
+  let pageToken;
+  do {
+    const options = {
+      personFields: 'names,phoneNumbers,emailAddresses',
+      pageSize: 1000
+    };
+    if (pageToken) {
+      options.pageToken = pageToken;
+    }
+
+    const result = People.People.Connections.list('people/me', options);
+    const connections = result.connections || [];
+    const match = connections.find(function(person) {
+      const phones = person.phoneNumbers || [];
+      const emails = person.emailAddresses || [];
+      const phoneMatch = phones.some(function(phone) {
+        return normalizePhoneNumber(phone.value) === contact.phoneNumber;
+      });
+      const emailMatch = contact.email && emails.some(function(email) {
+        return String(email.value || '').toLowerCase() === contact.email;
+      });
+      return phoneMatch || emailMatch;
     });
 
-    return JSON.parse(JSON.parse(response.getContentText()).choices[0].message.content);
-  } catch (e) {
-    Logger.log("Contact GPT parse failed: " + e);
-    return null;
-  }
+    if (match) {
+      return match;
+    }
+    pageToken = result.nextPageToken;
+  } while (pageToken);
+
+  return null;
 }
 
 function createContact(contact) {
   const resource = {
-    names: [{ givenName: contact.firstName, familyName: contact.lastName }],
+    names: [{
+      givenName: contact.firstName,
+      familyName: contact.lastName
+    }],
     phoneNumbers: [{ value: contact.phoneNumber }]
   };
 
-  if (contact.email) resource.emailAddresses = [{ value: contact.email }];
-  if (contact.company) resource.organizations = [{ name: contact.company }];
-
-  const created = PeopleService.People.createContact(resource);
-
-  if (contact.label) {
-    const group = getOrCreateContactGroup(contact.label);
-    addContactToGroupUsingREST(created.resourceName, group.resourceName);
+  if (contact.email) {
+    resource.emailAddresses = [{ value: contact.email }];
   }
+  if (contact.company) {
+    resource.organizations = [{ name: contact.company }];
+  }
+
+  const created = People.People.createContact(resource);
+  let groupAssignmentFailed = false;
+  if (contact.label) {
+    const lock = LockService.getScriptLock();
+    lock.waitLock(10000);
+    try {
+      const group = getOrCreateContactGroup(contact.label);
+      addContactToGroupUsingRest(created.resourceName, group.resourceName);
+    } catch (error) {
+      groupAssignmentFailed = true;
+      logError('contact_group_assignment_failed', error, {
+        contactResourceName: created.resourceName
+      });
+    } finally {
+      lock.releaseLock();
+    }
+  }
+
+  return {
+    created: created,
+    groupAssignmentFailed: groupAssignmentFailed
+  };
 }
 
 function getOrCreateContactGroup(labelName) {
-  const groups = PeopleService.ContactGroups.list({ pageSize: 100 }).contactGroups || [];
-  const existing = groups.find(g => g.formattedName.toLowerCase() === labelName.toLowerCase());
-  if (existing) return existing;
-  return PeopleService.ContactGroups.create({ contactGroup: { name: labelName } });
+  let pageToken;
+  do {
+    const options = { pageSize: 1000 };
+    if (pageToken) {
+      options.pageToken = pageToken;
+    }
+    const result = People.ContactGroups.list(options);
+    const groups = result.contactGroups || [];
+    const existing = groups.find(function(group) {
+      return normalizeComparableText(group.formattedName) === normalizeComparableText(labelName);
+    });
+    if (existing) {
+      return existing;
+    }
+    pageToken = result.nextPageToken;
+  } while (pageToken);
+
+  return People.ContactGroups.create({ contactGroup: { name: labelName } });
 }
 
-function addContactToGroupUsingREST(contactResourceName, groupResourceName) {
+function addContactToGroupUsingRest(contactResourceName, groupResourceName) {
   const groupId = groupResourceName.split('/')[1];
-  const url = `https://people.googleapis.com/v1/contactGroups/${groupId}/members:modify`;
-  const payload = {
-    resourceNamesToAdd: [contactResourceName]
-  };
+  const response = UrlFetchApp.fetch(
+    `https://people.googleapis.com/v1/contactGroups/${groupId}/members:modify`,
+    {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify({ resourceNamesToAdd: [contactResourceName] }),
+      headers: {
+        Authorization: `Bearer ${ScriptApp.getOAuthToken()}`
+      },
+      muteHttpExceptions: true
+    }
+  );
 
-  const options = {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(payload),
-    headers: {
-      Authorization: `Bearer ${ScriptApp.getOAuthToken()}`
-    },
-    muteHttpExceptions: true
-  };
-
-  const response = UrlFetchApp.fetch(url, options);
   if (response.getResponseCode() >= 400) {
-    const result = JSON.parse(response.getContentText());
-    throw new Error(`Group assignment failed: ${result.error?.message || response.getContentText()}`);
+    throw new Error(`Contact created, but group assignment failed: ${truncateForLog(response.getContentText())}`);
   }
+}
+
+function fetchTwilioMedia(mediaUrl) {
+  const accountSid = getRequiredProperty('TWILIO_ACCOUNT_SID');
+  const authToken = getRequiredProperty('TWILIO_AUTH_TOKEN');
+  return UrlFetchApp.fetch(mediaUrl, {
+    headers: {
+      Authorization: 'Basic ' + Utilities.base64Encode(`${accountSid}:${authToken}`)
+    },
+    muteHttpExceptions: true,
+    followRedirects: true
+  });
+}
+
+function sendWhatsAppReply(to, message) {
+  const accountSid = getRequiredProperty('TWILIO_ACCOUNT_SID');
+  const authToken = getRequiredProperty('TWILIO_AUTH_TOKEN');
+  const fromNumber = getRequiredProperty('TWILIO_WHATSAPP_NUM');
+  const response = fetchWithRetry(
+    `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`,
+    {
+      method: 'post',
+      payload: {
+        To: to,
+        From: fromNumber,
+        Body: message
+      },
+      headers: {
+        Authorization: 'Basic ' + Utilities.base64Encode(`${accountSid}:${authToken}`)
+      },
+      muteHttpExceptions: true
+    },
+    3
+  );
+
+  if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) {
+    throw new Error(`Twilio reply failed (${response.getResponseCode()}): ${truncateForLog(response.getContentText())}`);
+  }
+}
+
+function fetchWithRetry(url, options, attempts) {
+  let response;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    response = UrlFetchApp.fetch(url, options);
+    const code = response.getResponseCode();
+    if (code < 429 || code >= 500 || attempt === attempts) {
+      return response;
+    }
+    Utilities.sleep(Math.pow(2, attempt - 1) * 500);
+  }
+  return response;
+}
+
+function claimMessage(messageSid) {
+  const cache = CacheService.getScriptCache();
+  const key = `processed:${messageSid}`;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    if (cache.get(key)) {
+      return false;
+    }
+    cache.put(key, '1', CONFIG.processedMessageTtlSeconds);
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function storePendingEvent(from, eventData) {
+  CacheService.getScriptCache().put(
+    pendingEventKey(from),
+    JSON.stringify(eventData),
+    CONFIG.pendingEventTtlSeconds
+  );
+}
+
+function getPendingEvent(from) {
+  const value = CacheService.getScriptCache().get(pendingEventKey(from));
+  if (!value) {
+    return null;
+  }
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    deletePendingEvent(from);
+    return null;
+  }
+}
+
+function deletePendingEvent(from) {
+  CacheService.getScriptCache().remove(pendingEventKey(from));
+}
+
+function pendingEventKey(from) {
+  return `pending:${hashForLog(from)}`;
+}
+
+function isAllowedSender(from) {
+  if (!from) {
+    return false;
+  }
+  return getAllowedNumbers().indexOf(from) !== -1;
+}
+
+function safeIsAllowedSender(from) {
+  try {
+    return isAllowedSender(from);
+  } catch (error) {
+    return false;
+  }
+}
+
+function getAllowedNumbers() {
+  return getRequiredProperty('ALLOWED_NUMBERS')
+    .split(',')
+    .map(function(value) { return value.trim(); })
+    .filter(Boolean);
+}
+
+function validateConfiguration() {
+  const missing = REQUIRED_PROPERTIES.filter(function(name) {
+    return !SCRIPT_PROPERTIES.getProperty(name);
+  });
+  if (missing.length > 0) {
+    throw new Error(`Missing Script Properties: ${missing.join(', ')}`);
+  }
+}
+
+function getRequiredProperty(name) {
+  const value = SCRIPT_PROPERTIES.getProperty(name);
+  if (!value) {
+    throw new Error(`Missing Script Property: ${name}`);
+  }
+  return value;
+}
+
+function isConfirmationCommand(command) {
+  return ['yes', 'y', 'כן', 'אישור', 'אשר'].indexOf(command) !== -1;
+}
+
+function isCancelCommand(command) {
+  return ['no', 'n', 'cancel', 'לא', 'בטל', 'ביטול'].indexOf(command) !== -1;
+}
+
+function isValidDatePart(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  const parts = value.split('-').map(Number);
+  const date = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  return date.getUTCFullYear() === parts[0] &&
+    date.getUTCMonth() === parts[1] - 1 &&
+    date.getUTCDate() === parts[2];
+}
+
+function isValidTimePart(value) {
+  if (!/^\d{2}:\d{2}$/.test(value)) {
+    return false;
+  }
+  const parts = value.split(':').map(Number);
+  return parts[0] >= 0 && parts[0] <= 23 && parts[1] >= 0 && parts[1] <= 59;
+}
+
+function sanitizeText(value, maxLength) {
+  return String(value || '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .substring(0, maxLength);
+}
+
+function normalizeComparableText(value) {
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function hashForLog(value) {
+  if (!value) {
+    return '';
+  }
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    value,
+    Utilities.Charset.UTF_8
+  );
+  return Utilities.base64EncodeWebSafe(digest).substring(0, 12);
+}
+
+function truncateForLog(value) {
+  return String(value || '').substring(0, 500);
+}
+
+function logEvent(name, details) {
+  console.log(JSON.stringify({
+    severity: 'INFO',
+    event: name,
+    details: details || {}
+  }));
+}
+
+function logError(name, error, details) {
+  console.error(JSON.stringify({
+    severity: 'ERROR',
+    event: name,
+    message: error && error.message ? error.message : String(error),
+    details: details || {}
+  }));
+}
+
+function missingFieldsMessage(fields) {
+  const labels = {
+    title: 'שם האירוע',
+    date: 'תאריך',
+    startTime: 'שעת התחלה'
+  };
+  const missing = fields.map(function(field) {
+    return labels[field] || field;
+  }).join(', ');
+  return `⛔ חסרים פרטים: ${missing}. נא לשלוח אותם בהודעה חדשה.`;
+}
+
+function displayContactName(contact) {
+  return [contact.firstName, contact.lastName].filter(Boolean).join(' ');
+}
+
+function contactHelpMessage() {
+  return 'שלחו: Add contact: שם, טלפון, אימייל, חברה, תווית. אפשר גם "הוסף איש קשר:". רק שם וטלפון הם חובה.';
+}
+
+function helpMessage() {
+  return [
+    'אפשר לשלוח:',
+    '📅 אירוע: "פגישה עם דנה ביום חמישי ב־15:30"',
+    '📷 תמונה של הזמנה',
+    '👤 Add contact: Name, +972..., email, company, label',
+    '👤 הוסף איש קשר: שם, טלפון, אימייל, חברה, תווית',
+    '',
+    'אירועים מתווספים רק לאחר אישור כן / YES.'
+  ].join('\n');
+}
+
+function webhookResponse() {
+  return ContentService.createTextOutput('OK')
+    .setMimeType(ContentService.MimeType.TEXT);
 }

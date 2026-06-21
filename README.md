@@ -66,12 +66,44 @@ Supports 3 input types:
 ## 🚀 Setup Guide
 
 1. **Create a Google Apps Script Project**  
-2. **Enable APIs**: Calendar, People, Gmail  
-3. **Set Script Properties** for keys and tokens  
+2. **Enable the Advanced People service** in Apps Script and enable the People
+   API in the linked Google Cloud project. The service identifier must be
+   `People`.
+3. **Set Script Properties** for keys and tokens (see below)
 4. **Deploy Webhook URL to Twilio**  
 5. **Test via WhatsApp** — text, contact, or image
 
-_(Full instructions in the original README body above.)_
+### Required Script Properties
+
+| Property | Example / purpose |
+|----------|-------------------|
+| `OPENAI_API_KEY` | OpenAI API key |
+| `OPENAI_MODEL` | Optional; defaults to `gpt-4o-mini` |
+| `CALENDAR_ID` | Target Google Calendar ID |
+| `TWILIO_ACCOUNT_SID` | Twilio account SID |
+| `TWILIO_AUTH_TOKEN` | Twilio auth token |
+| `TWILIO_WHATSAPP_NUM` | Sender, e.g. `whatsapp:+14155238886` |
+| `ALLOWED_NUMBERS` | Comma-separated senders, e.g. `whatsapp:+972...,whatsapp:+972...` |
+| `TIME_ZONE` | Optional; defaults to `Asia/Jerusalem` |
+| `DEFAULT_COUNTRY_CODE` | Optional; defaults to `+972` |
+
+The previous misspelled property `TWILIO_WHASATPP_NUM` is no longer used.
+
+### Safer Event Flow
+
+Calendar requests are parsed into a pending event. The bot shows the date and
+time, then waits up to 10 minutes for `YES` / `כן`. `CANCEL` / `לא` discards
+the pending event. Twilio retries are deduplicated using `MessageSid`, and
+matching calendar events are not created twice.
+
+### Webhook Security
+
+Restricting `ALLOWED_NUMBERS` prevents unauthorized bot use, but it does not
+prove that a request came from Twilio. Google Apps Script web apps do not
+reliably expose the `X-Twilio-Signature` request header. For public production
+deployments, place a small Cloud Run, Cloud Function, or API Gateway endpoint
+in front of Apps Script, validate Twilio's signature there, and forward only
+valid requests.
 
 ---
 
