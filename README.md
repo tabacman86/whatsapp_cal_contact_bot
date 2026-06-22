@@ -86,8 +86,31 @@ Supports 3 input types:
 | `ALLOWED_NUMBERS` | Comma-separated senders, e.g. `whatsapp:+972...,whatsapp:+972...` |
 | `TIME_ZONE` | Optional; defaults to `Asia/Jerusalem` |
 | `DEFAULT_COUNTRY_CODE` | Optional; defaults to `+972` |
+| `LOG_SPREADSHEET_ID` | Created automatically by `setupPersistentLogging()` |
 
 The previous misspelled property `TWILIO_WHASATPP_NUM` is no longer used.
+
+### Persistent Diagnostics
+
+After deploying the code, open the Apps Script editor, select
+`setupPersistentLogging`, and click **Run** once. Approve the requested Google
+Sheets permission. The function creates a private spreadsheet named
+`WhatsApp Calendar Bot Logs`, stores its ID in `LOG_SPREADSHEET_ID`, and prints
+the spreadsheet URL in the execution log.
+
+The `Bot Logs` tab records webhook stages and sanitized errors. Phone numbers,
+Twilio account SIDs, bearer tokens, message bodies, and API keys are not
+written to the sheet. If spreadsheet logging itself fails, webhook processing
+continues and the failure remains available in Apps Script execution logs.
+
+For an outbound-message problem:
+
+1. Send `help` from an allowed WhatsApp number.
+2. Open the log spreadsheet and inspect the latest rows.
+3. `webhook_received` confirms Twilio reached Apps Script.
+4. `twilio_reply_accepted` confirms Twilio accepted the outbound message.
+5. `webhook_failed` containing `Twilio reply failed` includes the HTTP status
+   and sanitized Twilio error response.
 
 ### Safer Event Flow
 

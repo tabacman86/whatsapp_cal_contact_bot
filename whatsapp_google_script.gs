@@ -3,6 +3,7 @@ const SCRIPT_PROPERTIES = PropertiesService.getScriptProperties();
 const CONFIG = {
   timeZone: SCRIPT_PROPERTIES.getProperty('TIME_ZONE') || 'Asia/Jerusalem',
   openAiModel: SCRIPT_PROPERTIES.getProperty('OPENAI_MODEL') || 'gpt-4o-mini',
+  logSheetName: 'Bot Logs',
   defaultEventMinutes: 60,
   pendingEventTtlSeconds: 10 * 60,
   processedMessageTtlSeconds: 6 * 60 * 60,
@@ -85,6 +86,12 @@ function doPost(e) {
 
   try {
     validateConfiguration();
+    logEvent('webhook_received', {
+      messageSid: messageSid,
+      sender: hashForLog(from),
+      hasBody: Boolean(params.Body),
+      mediaCount: parseInt(params.NumMedia || '0', 10)
+    });
 
     if (!isAllowedSender(from)) {
       logEvent('unauthorized_sender', { sender: hashForLog(from), messageSid: messageSid });
@@ -664,6 +671,18 @@ function sendWhatsAppReply(to, message) {
   if (response.getResponseCode() < 200 || response.getResponseCode() >= 300) {
     throw new Error(`Twilio reply failed (${response.getResponseCode()}): ${truncateForLog(response.getContentText())}`);
   }
+
+  let twilioResult = {};
+  try {
+    twilioResult = JSON.parse(response.getContentText());
+  } catch (error) {
+    // Delivery should not fail merely because diagnostics could not parse JSON.
+  }
+  logEvent('twilio_reply_accepted', {
+    responseCode: response.getResponseCode(),
+    messageSid: twilioResult.sid || '',
+    status: twilioResult.status || ''
+  });
 }
 
 function fetchWithRetry(url, options, attempts) {
@@ -819,20 +838,97 @@ function truncateForLog(value) {
 }
 
 function logEvent(name, details) {
-  console.log(JSON.stringify({
+  const record = {
     severity: 'INFO',
     event: name,
     details: details || {}
-  }));
+  };
+  console.log(JSON.stringify(record));
+  writePersistentLog(record);
 }
 
 function logError(name, error, details) {
-  console.error(JSON.stringify({
+  const record = {
     severity: 'ERROR',
     event: name,
-    message: error && error.message ? error.message : String(error),
+    message: redactSensitiveText(error && error.message ? error.message : String(error)),
     details: details || {}
-  }));
+  };
+  console.error(JSON.stringify(record));
+  writePersistentLog(record);
+}
+
+/** Run once from the Apps Script editor to create the private log sheet. */
+function setupPersistentLogging() {
+  const existingId = SCRIPT_PROPERTIES.getProperty('LOG_SPREADSHEET_ID');
+  if (existingId) {
+    const existingSpreadsheet = SpreadsheetApp.openById(existingId);
+    ensureLogSheet(existingSpreadsheet);
+    writePersistentLog({ severity: 'INFO', event: 'logging_setup_verified', details: {} });
+    console.log(`Persistent logging already configured: ${existingSpreadsheet.getUrl()}`);
+    return existingSpreadsheet.getUrl();
+  }
+
+  const spreadsheet = SpreadsheetApp.create('WhatsApp Calendar Bot Logs');
+  SCRIPT_PROPERTIES.setProperty('LOG_SPREADSHEET_ID', spreadsheet.getId());
+  ensureLogSheet(spreadsheet);
+  writePersistentLog({ severity: 'INFO', event: 'logging_setup_completed', details: {} });
+  console.log(`Persistent logging configured: ${spreadsheet.getUrl()}`);
+  return spreadsheet.getUrl();
+}
+
+function writePersistentLog(record) {
+  const spreadsheetId = SCRIPT_PROPERTIES.getProperty('LOG_SPREADSHEET_ID');
+  if (!spreadsheetId) return;
+
+  try {
+    const lock = LockService.getScriptLock();
+    lock.waitLock(5000);
+    try {
+      const spreadsheet = SpreadsheetApp.openById(spreadsheetId);
+      const sheet = ensureLogSheet(spreadsheet);
+      sheet.appendRow([
+        new Date(),
+        record.severity || 'INFO',
+        sanitizeText(record.event, 100),
+        redactSensitiveText(record.message || ''),
+        truncateForLog(JSON.stringify(record.details || {}))
+      ]);
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (loggingError) {
+    console.error(JSON.stringify({
+      severity: 'ERROR',
+      event: 'persistent_logging_failed',
+      message: redactSensitiveText(loggingError.message || String(loggingError))
+    }));
+  }
+}
+
+function ensureLogSheet(spreadsheet) {
+  let sheet = spreadsheet.getSheetByName(CONFIG.logSheetName);
+  if (!sheet) sheet = spreadsheet.insertSheet(CONFIG.logSheetName);
+
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(['Timestamp', 'Severity', 'Event', 'Message', 'Details']);
+    sheet.setFrozenRows(1);
+    sheet.getRange(1, 1, 1, 5).setFontWeight('bold');
+    sheet.setColumnWidth(1, 180);
+    sheet.setColumnWidth(2, 90);
+    sheet.setColumnWidth(3, 220);
+    sheet.setColumnWidth(4, 500);
+    sheet.setColumnWidth(5, 500);
+  }
+  return sheet;
+}
+
+function redactSensitiveText(value) {
+  return truncateForLog(value)
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/AC[a-f0-9]{32}/gi, 'AC[REDACTED]')
+    .replace(/whatsapp:\+\d{8,15}/gi, 'whatsapp:[REDACTED]')
+    .replace(/\+\d{8,15}/g, '[PHONE REDACTED]');
 }
 
 function missingFieldsMessage(fields) {
