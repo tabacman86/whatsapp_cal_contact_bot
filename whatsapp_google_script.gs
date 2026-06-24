@@ -6,6 +6,7 @@ const CONFIG = {
   logSheetName: 'Bot Logs',
   defaultEventMinutes: 60,
   pendingEventTtlSeconds: 10 * 60,
+  contactWizardTtlSeconds: 30 * 60,
   processedMessageTtlSeconds: 6 * 60 * 60,
   duplicateWindowMinutes: 5,
   maxImageBytes: 10 * 1024 * 1024
@@ -130,12 +131,27 @@ function routeIncomingMessage(params, from) {
   const body = String(params.Body || '').trim();
   const command = body.toLowerCase();
 
-  if (isConfirmationCommand(command)) {
-    return confirmPendingEvent(from);
+  if (isContactWizardStart(command)) {
+    return startContactWizard(from);
   }
 
+  const contactWizard = getContactWizard(from);
+  const pendingEvent = getPendingEvent(from);
+
   if (isCancelCommand(command)) {
-    return cancelPendingEvent(from);
+    return cancelActiveOperation(from, Boolean(contactWizard), Boolean(pendingEvent));
+  }
+
+  if (contactWizard) {
+    return handleContactWizardInput(body, from, contactWizard);
+  }
+
+  if (pendingEvent && isEventEditCommand(body)) {
+    return editPendingEvent(body, from, pendingEvent);
+  }
+
+  if (isConfirmationCommand(command)) {
+    return confirmPendingEvent(from);
   }
 
   if (command === 'help' || command === 'עזרה') {
@@ -247,6 +263,137 @@ function cancelPendingEvent(from) {
 
   deletePendingEvent(from);
   return '🗑️ האירוע בוטל ולא נוסף ליומן.';
+}
+
+function cancelActiveOperation(from, hasContactWizard, hasPendingEvent) {
+  if (!hasContactWizard && !hasPendingEvent) {
+    return 'אין פעולה פעילה לביטול.';
+  }
+
+  if (hasContactWizard) {
+    deleteContactWizard(from);
+  }
+  if (hasPendingEvent) {
+    deletePendingEvent(from);
+  }
+
+  logEvent('active_operation_cancelled', {
+    sender: hashForLog(from),
+    contactWizard: hasContactWizard,
+    pendingEvent: hasPendingEvent
+  });
+
+  if (hasContactWizard && hasPendingEvent) {
+    return '🗑️ יצירת איש הקשר והאירוע שממתין לאישור בוטלו.';
+  }
+  if (hasContactWizard) {
+    return '🗑️ יצירת איש הקשר בוטלה.';
+  }
+  return '🗑️ האירוע בוטל ולא נוסף ליומן.';
+}
+
+function editPendingEvent(message, from, pending) {
+  try {
+    const edit = parseEventEditCommand(message);
+    if (!edit) {
+      return eventEditHelpMessage();
+    }
+
+    const local = eventToLocalParts(pending);
+    if (edit.type === 'subject') {
+      local.title = edit.value;
+    } else if (edit.type === 'date') {
+      local.date = edit.value;
+    } else if (edit.type === 'time') {
+      local.startTime = edit.startTime;
+      local.endTime = edit.endTime;
+    }
+
+    const updated = normalizeAndValidateEvent({
+      title: local.title,
+      description: pending.description || '',
+      location: pending.location || '',
+      date: local.date,
+      startTime: local.startTime,
+      endTime: local.endTime
+    });
+    storePendingEvent(from, updated);
+    logEvent('pending_event_edited', {
+      sender: hashForLog(from),
+      field: edit.type
+    });
+    return `✏️ האירוע עודכן.\n\n${formatEventConfirmation(updated)}`;
+  } catch (error) {
+    logError('pending_event_edit_failed', error, {
+      sender: hashForLog(from)
+    });
+    return `⚠️ השינוי אינו תקין והאירוע המקורי נשמר.\n\n${eventEditHelpMessage()}`;
+  }
+}
+
+function parseEventEditCommand(message) {
+  const text = String(message || '').trim();
+  let match = text.match(/^(?:subject|title|נושא|כותרת)\s*:\s*(.+)$/i);
+  if (match) {
+    const title = sanitizeText(match[1], 160);
+    return title ? { type: 'subject', value: title } : null;
+  }
+
+  match = text.match(/^(?:date|תאריך)\s*:\s*(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/i);
+  if (match) {
+    const day = String(parseInt(match[1], 10)).padStart(2, '0');
+    const month = String(parseInt(match[2], 10)).padStart(2, '0');
+    const date = `${match[3]}-${month}-${day}`;
+    return isValidDatePart(date) ? { type: 'date', value: date } : null;
+  }
+
+  match = text.match(
+    /^(?:time|שעה|זמן)\s*:\s*(?:(?:from|frim|מ(?:שעה)?)\s*)?(\d{1,2}(?::\d{2})?)\s*(?:to|עד|[-–])\s*(\d{1,2}(?::\d{2})?)$/i
+  );
+  if (match) {
+    const startTime = normalizeClockTime(match[1]);
+    const endTime = normalizeClockTime(match[2]);
+    if (!startTime || !endTime) return null;
+    return { type: 'time', startTime: startTime, endTime: endTime };
+  }
+
+  return null;
+}
+
+function normalizeClockTime(value) {
+  const parts = String(value || '').split(':');
+  const hour = parseInt(parts[0], 10);
+  const minute = parts.length > 1 ? parseInt(parts[1], 10) : 0;
+  const normalized = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  return isValidTimePart(normalized) ? normalized : '';
+}
+
+function eventToLocalParts(eventData) {
+  const start = new Date(eventData.startDateTime);
+  const end = new Date(eventData.endDateTime);
+  return {
+    title: eventData.title,
+    date: Utilities.formatDate(start, CONFIG.timeZone, 'yyyy-MM-dd'),
+    startTime: Utilities.formatDate(start, CONFIG.timeZone, 'HH:mm'),
+    endTime: Utilities.formatDate(end, CONFIG.timeZone, 'HH:mm')
+  };
+}
+
+function isEventEditCommand(message) {
+  return /^(?:subject|title|נושא|כותרת|date|תאריך|time|שעה|זמן)\s*:/i.test(
+    String(message || '').trim()
+  );
+}
+
+function eventEditHelpMessage() {
+  return [
+    'אפשר לתקן את האירוע לפני השמירה:',
+    'subject: נושא חדש',
+    'date: 25/06/2026',
+    'time: from 14:00 to 15:30',
+    '',
+    'אפשר גם: נושא:, תאריך:, שעה: 14:00 עד 15:30'
+  ].join('\n');
 }
 
 function extractEventData(text, base64Image, mediaType) {
@@ -425,7 +572,12 @@ function formatEventConfirmation(eventData) {
     `📅 ${date}`,
     `🕐 ${startTime}–${endTime}${location}`,
     '',
-    'השב/י כן או YES לאישור, לא או CANCEL לביטול.'
+    'השב/י כן או YES לאישור, לא או CANCEL לביטול.',
+    '',
+    'לתיקון לפני השמירה:',
+    'subject: נושא חדש',
+    'date: 25/06/2026',
+    'time: from 14:00 to 15:30'
   ].join('\n');
 }
 
@@ -455,6 +607,236 @@ function handleContactRequest(message) {
     logError('contact_create_failed', error);
     return '⚠️ לא הצלחתי ליצור את איש הקשר. נא לבדוק את הפרטים ולנסות שוב.';
   }
+}
+
+function startContactWizard(from) {
+  deletePendingEvent(from);
+  storeContactWizard(from, {
+    step: 'name',
+    contact: {
+      firstName: '',
+      lastName: '',
+      phoneNumber: '',
+      email: '',
+      company: '',
+      label: ''
+    },
+    labels: []
+  });
+  logEvent('contact_wizard_started', { sender: hashForLog(from) });
+  return [
+    '👤 יצירת איש קשר חדש',
+    '',
+    'הכניסו שם מלא (חובה).',
+    'לביטול בכל שלב: בטל או CANCEL'
+  ].join('\n');
+}
+
+function handleContactWizardInput(body, from, wizard) {
+  const command = String(body || '').trim().toLowerCase();
+  if (isCancelCommand(command)) {
+    deleteContactWizard(from);
+    logEvent('contact_wizard_cancelled', { sender: hashForLog(from) });
+    return 'יצירת איש הקשר בוטלה.';
+  }
+
+  if (!body) return contactWizardPrompt(wizard);
+
+  if (wizard.step === 'name') {
+    const name = splitContactName(body);
+    if (!name.firstName && !name.lastName) {
+      return '⚠️ השם אינו תקין. הכניסו שם מלא (חובה).';
+    }
+    wizard.contact.firstName = name.firstName;
+    wizard.contact.lastName = name.lastName;
+    wizard.step = 'phone';
+    storeContactWizard(from, wizard);
+    return 'הכניסו מספר טלפון (חובה), לדוגמה: 0501234567 או +972501234567';
+  }
+
+  if (wizard.step === 'phone') {
+    const phoneNumber = normalizePhoneNumber(body);
+    if (!phoneNumber) {
+      return '⚠️ מספר הטלפון אינו תקין. נסו שוב בפורמט 0501234567 או +972501234567.';
+    }
+    wizard.contact.phoneNumber = phoneNumber;
+    wizard.step = 'email';
+    storeContactWizard(from, wizard);
+    return 'הכניסו כתובת אימייל (לא חובה).\nכדי להשאיר ריק: דלג או SKIP';
+  }
+
+  if (wizard.step === 'email') {
+    if (isSkipCommand(command)) {
+      wizard.contact.email = '';
+    } else {
+      const email = String(body).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return '⚠️ כתובת האימייל אינה תקינה. נסו שוב, או כתבו דלג.';
+      }
+      wizard.contact.email = email;
+    }
+    wizard.step = 'company';
+    storeContactWizard(from, wizard);
+    return 'הכניסו שם חברה (לא חובה).\nכדי להשאיר ריק: דלג או SKIP';
+  }
+
+  if (wizard.step === 'company') {
+    wizard.contact.company = isSkipCommand(command) ? '' : sanitizeText(body, 200);
+    const labels = listContactGroupsBySize();
+    wizard.labels = labels;
+    wizard.labelPage = 0;
+    wizard.step = 'label';
+    storeContactWizard(from, wizard);
+    return formatContactLabelPrompt(labels, wizard.labelPage);
+  }
+
+  if (wizard.step === 'label') {
+    if (isShowMoreCommand(command)) {
+      const nextPage = (wizard.labelPage || 0) + 1;
+      if (nextPage * 8 >= (wizard.labels || []).length) {
+        return `אין תוויות נוספות.\n\n${formatContactLabelPrompt(wizard.labels || [], wizard.labelPage || 0)}`;
+      }
+      wizard.labelPage = nextPage;
+      storeContactWizard(from, wizard);
+      return formatContactLabelPrompt(wizard.labels || [], wizard.labelPage);
+    }
+
+    const label = resolveContactLabel(body, wizard.labels || []);
+    if (!label) {
+      return `⚠️ יש לבחור תווית קיימת או ליצור חדשה.\n\n${formatContactLabelPrompt(wizard.labels || [], wizard.labelPage || 0)}`;
+    }
+    wizard.contact.label = label;
+    return finishContactWizard(from, wizard.contact);
+  }
+
+  deleteContactWizard(from);
+  return '⚠️ תהליך יצירת איש הקשר פג. שלחו "add contact" כדי להתחיל מחדש.';
+}
+
+function finishContactWizard(from, contact) {
+  try {
+    const validation = validateAndNormalizeContact(contact);
+    if (!validation.valid) {
+      deleteContactWizard(from);
+      return `⚠️ ${validation.error}\nשלחו "add contact" כדי להתחיל מחדש.`;
+    }
+
+    const existing = findExistingContact(validation.contact);
+    if (existing) {
+      deleteContactWizard(from);
+      return `ℹ️ איש הקשר "${displayContactName(validation.contact)}" כבר קיים.`;
+    }
+
+    const result = createContact(validation.contact);
+    deleteContactWizard(from);
+    logEvent('contact_wizard_completed', { sender: hashForLog(from) });
+    if (result.groupAssignmentFailed) {
+      return `✅ איש הקשר "${displayContactName(validation.contact)}" נוצר, אך לא נוסף לתווית.`;
+    }
+    return `✅ איש הקשר "${displayContactName(validation.contact)}" נוצר ונוסף לתווית "${validation.contact.label}".`;
+  } catch (error) {
+    logError('contact_wizard_create_failed', error, { sender: hashForLog(from) });
+    return '⚠️ לא הצלחתי ליצור את איש הקשר. הפרטים נשמרו זמנית; נסו לשלוח שוב את התווית.';
+  }
+}
+
+function contactWizardPrompt(wizard) {
+  if (wizard.step === 'name') return 'הכניסו שם מלא (חובה).';
+  if (wizard.step === 'phone') return 'הכניסו מספר טלפון (חובה).';
+  if (wizard.step === 'email') return 'הכניסו אימייל, או דלג.';
+  if (wizard.step === 'company') return 'הכניסו שם חברה, או דלג.';
+  if (wizard.step === 'label') {
+    return formatContactLabelPrompt(wizard.labels || [], wizard.labelPage || 0);
+  }
+  return 'שלחו "add contact" כדי להתחיל מחדש.';
+}
+
+function splitContactName(value) {
+  const fullName = sanitizeText(value, 200);
+  const parts = fullName.split(/\s+/).filter(Boolean);
+  return {
+    firstName: parts.shift() || '',
+    lastName: parts.join(' ')
+  };
+}
+
+function listContactGroupsBySize() {
+  const groupsByName = {};
+  let pageToken;
+  do {
+    const options = { pageSize: 1000 };
+    if (pageToken) options.pageToken = pageToken;
+    const result = People.ContactGroups.list(options);
+    (result.contactGroups || []).forEach(function(group) {
+      const name = sanitizeText(group.formattedName || group.name, 100);
+      if (name) {
+        groupsByName[normalizeComparableText(name)] = {
+          name: name,
+          memberCount: Number(group.memberCount || 0)
+        };
+      }
+    });
+    pageToken = result.nextPageToken;
+  } while (pageToken);
+  return Object.keys(groupsByName)
+    .map(function(key) { return groupsByName[key]; })
+    .sort(function(a, b) {
+      return b.memberCount - a.memberCount || a.name.localeCompare(b.name);
+    });
+}
+
+function formatContactLabelPrompt(labels, page) {
+  const pageSize = 8;
+  const currentPage = Math.max(0, page || 0);
+  const start = currentPage * pageSize;
+  const visibleLabels = labels.slice(start, start + pageSize);
+  const lines = ['בחרו תווית לאיש הקשר (חובה):'];
+  if (visibleLabels.length > 0) {
+    visibleLabels.forEach(function(label, index) {
+      const item = normalizeContactLabelItem(label);
+      lines.push(`${start + index + 1}. ${item.name} (${item.memberCount})`);
+    });
+    if (start + visibleLabels.length < labels.length) {
+      lines.push('');
+      lines.push('לתוויות נוספות: הצג עוד');
+    }
+  } else {
+    lines.push('אין עדיין תוויות זמינות.');
+  }
+  lines.push('');
+  lines.push('ליצירת תווית חדשה: חדש: שם התווית');
+  return lines.join('\n');
+}
+
+function resolveContactLabel(value, labels) {
+  const input = sanitizeText(value, 100);
+  const newLabelMatch = input.match(/^(?:חדש|new)\s*:\s*(.+)$/i);
+  if (newLabelMatch) return sanitizeText(newLabelMatch[1], 100);
+
+  if (/^\d+$/.test(input)) {
+    const index = parseInt(input, 10) - 1;
+    return labels[index] ? normalizeContactLabelItem(labels[index]).name : '';
+  }
+
+  const normalizedInput = normalizeComparableText(input);
+  const matchingLabel = labels.find(function(label) {
+    return normalizeComparableText(normalizeContactLabelItem(label).name) === normalizedInput;
+  });
+  return matchingLabel ? normalizeContactLabelItem(matchingLabel).name : '';
+}
+
+function normalizeContactLabelItem(label) {
+  if (typeof label === 'string') {
+    return { name: label, memberCount: 0 };
+  }
+  return {
+    name: sanitizeText(label && label.name, 100),
+    memberCount: Number(label && label.memberCount || 0)
+  };
+}
+
+function isShowMoreCommand(command) {
+  return ['הצג עוד', 'עוד', 'show more', 'more'].indexOf(command) !== -1;
 }
 
 function extractContactFromOpenAI(message) {
@@ -743,6 +1125,41 @@ function pendingEventKey(from) {
   return `pending:${hashForLog(from)}`;
 }
 
+function storeContactWizard(from, wizard) {
+  CacheService.getScriptCache().put(
+    contactWizardKey(from),
+    JSON.stringify(wizard),
+    CONFIG.contactWizardTtlSeconds
+  );
+}
+
+function getContactWizard(from) {
+  const value = CacheService.getScriptCache().get(contactWizardKey(from));
+  if (!value) return null;
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    deleteContactWizard(from);
+    return null;
+  }
+}
+
+function deleteContactWizard(from) {
+  CacheService.getScriptCache().remove(contactWizardKey(from));
+}
+
+function contactWizardKey(from) {
+  return `contact-wizard:${hashForLog(from)}`;
+}
+
+function isContactWizardStart(command) {
+  return ['add contact', 'הוסף איש קשר'].indexOf(command) !== -1;
+}
+
+function isSkipCommand(command) {
+  return ['skip', 'דלג', '-', 'ריק'].indexOf(command) !== -1;
+}
+
 function isAllowedSender(from) {
   if (!from) {
     return false;
@@ -956,10 +1373,12 @@ function helpMessage() {
     'אפשר לשלוח:',
     '📅 אירוע: "פגישה עם דנה ביום חמישי ב־15:30"',
     '📷 תמונה של הזמנה',
+    '👤 add contact — יצירת איש קשר שלב אחר שלב',
     '👤 Add contact: Name, +972..., email, company, label',
     '👤 הוסף איש קשר: שם, טלפון, אימייל, חברה, תווית',
     '',
-    'אירועים מתווספים רק לאחר אישור כן / YES.'
+    'אירועים מתווספים רק לאחר אישור כן / YES.',
+    'בתהליך איש קשר אפשר לכתוב בטל / CANCEL בכל שלב.'
   ].join('\n');
 }
 

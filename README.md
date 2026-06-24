@@ -112,12 +112,55 @@ For an outbound-message problem:
 5. `webhook_failed` containing `Twilio reply failed` includes the HTTP status
    and sanitized Twilio error response.
 
+### Step-by-step Contact Creation
+
+Send `add contact` or `הוסף איש קשר` without a colon to start the guided flow:
+
+1. Full name — required.
+2. Phone number — required and normalized to international format.
+3. Email — optional; reply `דלג`, `SKIP`, `-`, or `ריק` to leave it empty.
+4. Company — optional; use the same skip commands.
+5. Contact tag — required. The bot lists existing Google Contact groups.
+
+At the tag step, reply with:
+
+- The displayed number, such as `2`.
+- The exact name of an existing tag.
+- `חדש: לקוחות` or `new: Customers` to create a new tag.
+- `הצג עוד` or `show more` to display the next page.
+
+Tags are sorted by their number of contacts, largest first. Eight tags are
+shown per page together with their contact counts.
+
+Reply `בטל` or `CANCEL` at any stage to discard the wizard. An unfinished
+wizard expires after 30 minutes. The original one-message command remains
+available:
+
+```text
+Add contact: Name, +972..., email, company, label
+```
+
 ### Safer Event Flow
 
 Calendar requests are parsed into a pending event. The bot shows the date and
 time, then waits up to 10 minutes for `YES` / `כן`. `CANCEL` / `לא` discards
 the pending event. Twilio retries are deduplicated using `MessageSid`, and
 matching calendar events are not created twice.
+
+`בטל`, `ביטול`, `לא`, `CANCEL`, `NO`, or `N` cancels the active multi-step
+operation, whether it is a pending event or a contact wizard.
+
+Before confirming, the pending event can be corrected with:
+
+```text
+subject: New subject
+date: 25/06/2026
+time: from 14:00 to 15:30
+```
+
+Hebrew forms are also supported: `נושא:`, `כותרת:`, `תאריך:`, and
+`שעה: 14:00 עד 15:30`. Each valid edit returns a refreshed preview. Invalid
+changes leave the original pending event unchanged.
 
 ### Webhook Security
 
