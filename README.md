@@ -153,14 +153,24 @@ operation, whether it is a pending event or a contact wizard.
 Before confirming, the pending event can be corrected with:
 
 ```text
-subject: New subject
-date: 25/06/2026
-time: from 14:00 to 15:30
+נושא חדש: פגישה עם אור והלני
+תאריך חדש: 25/06/2026
+שינוי שעה: מ 14:00 עד 15:30
 ```
 
-Hebrew forms are also supported: `נושא:`, `כותרת:`, `תאריך:`, and
-`שעה: 14:00 עד 15:30`. Each valid edit returns a refreshed preview. Invalid
-changes leave the original pending event unchanged.
+English forms are also supported: `subject: New subject`, `date: 25/06/2026`,
+and `time: from 14:00 to 15:30`. Short Hebrew forms are supported too:
+`נושא:`, `כותרת:`, `תאריך:`, and `שעה: 14:00 עד 15:30`. Each valid edit returns
+a refreshed preview. Invalid changes leave the original pending event unchanged.
+
+Two-step correction is supported as well:
+
+```text
+שינוי נושא
+פגישה עם אור והלני
+```
+
+The same pattern works for `שינוי תאריך` and `שינוי שעה`.
 
 ### Webhook Security
 

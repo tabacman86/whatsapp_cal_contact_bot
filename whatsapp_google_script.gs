@@ -146,12 +146,25 @@ function routeIncomingMessage(params, from) {
     return handleContactWizardInput(body, from, contactWizard);
   }
 
-  if (pendingEvent && isEventEditCommand(body)) {
-    return editPendingEvent(body, from, pendingEvent);
-  }
-
-  if (isConfirmationCommand(command)) {
-    return confirmPendingEvent(from);
+  if (pendingEvent) {
+    if (isConfirmationCommand(command)) {
+      return confirmPendingEvent(from);
+    }
+    const pendingEventEdit = getPendingEventEdit(from);
+    if (pendingEventEdit) {
+      return handlePendingEventEditValue(body, from, pendingEvent, pendingEventEdit);
+    }
+    const editStart = parseEventEditStartCommand(body);
+    if (editStart) {
+      return startPendingEventEdit(from, editStart);
+    }
+    if (isEventEditCommand(body)) {
+      return editPendingEvent(body, from, pendingEvent);
+    }
+    if (command === 'help' || command === 'עזרה') {
+      return `${formatEventConfirmation(pendingEvent)}\n\n${eventEditHelpMessage()}`;
+    }
+    return pendingEventActiveMessage(pendingEvent);
   }
 
   if (command === 'help' || command === 'עזרה') {
@@ -318,6 +331,7 @@ function editPendingEvent(message, from, pending) {
       endTime: local.endTime
     });
     storePendingEvent(from, updated);
+    deletePendingEventEdit(from);
     logEvent('pending_event_edited', {
       sender: hashForLog(from),
       field: edit.type
@@ -331,15 +345,94 @@ function editPendingEvent(message, from, pending) {
   }
 }
 
+function startPendingEventEdit(from, editStart) {
+  storePendingEventEdit(from, editStart);
+  return pendingEventEditPrompt(editStart.type);
+}
+
+function handlePendingEventEditValue(message, from, pending, editState) {
+  const value = String(message || '').trim();
+  const command = value.toLowerCase();
+  if (command === 'help' || command === 'עזרה') {
+    return pendingEventEditPrompt(editState.type);
+  }
+
+  const edit = parsePendingEventEditValue(editState.type, value);
+  if (!edit) {
+    return `⚠️ הערך לא תקין.\n\n${pendingEventEditPrompt(editState.type)}`;
+  }
+
+  return editPendingEvent(formatEditCommand(edit), from, pending);
+}
+
+function parsePendingEventEditValue(type, value) {
+  if (type === 'subject') {
+    const title = sanitizeText(value, 160);
+    return title ? { type: 'subject', value: title } : null;
+  }
+  if (type === 'date') {
+    const match = value.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/);
+    if (!match) return null;
+    const day = String(parseInt(match[1], 10)).padStart(2, '0');
+    const month = String(parseInt(match[2], 10)).padStart(2, '0');
+    const date = `${match[3]}-${month}-${day}`;
+    return isValidDatePart(date) ? { type: 'date', value: date } : null;
+  }
+  if (type === 'time') {
+    const match = value.match(/^(?:(?:from|frim|מ(?:שעה)?)\s*)?(\d{1,2}(?::\d{2})?)\s*(?:to|עד|[-–])\s*(\d{1,2}(?::\d{2})?)$/i);
+    if (!match) return null;
+    const startTime = normalizeClockTime(match[1]);
+    const endTime = normalizeClockTime(match[2]);
+    if (!startTime || !endTime) return null;
+    return { type: 'time', startTime: startTime, endTime: endTime };
+  }
+  return null;
+}
+
+function formatEditCommand(edit) {
+  if (edit.type === 'subject') {
+    return `subject: ${edit.value}`;
+  }
+  if (edit.type === 'date') {
+    const parts = edit.value.split('-');
+    return `date: ${parts[2]}/${parts[1]}/${parts[0]}`;
+  }
+  return `time: from ${edit.startTime} to ${edit.endTime}`;
+}
+
+function pendingEventEditPrompt(type) {
+  if (type === 'subject') {
+    return 'מה הנושא החדש? לדוגמה: פגישה עם אור והלני';
+  }
+  if (type === 'date') {
+    return 'מה התאריך החדש? לדוגמה: 25/06/2026';
+  }
+  return 'מה השעה החדשה? לדוגמה: מ 14:00 עד 15:30';
+}
+
+function parseEventEditStartCommand(message) {
+  const text = String(message || '').trim();
+  if (/^(?:change\s+subject|new\s+subject|שינוי\s+נושא|שנה\s+נושא|נושא\s+חדש)$/i.test(text)) {
+    return { type: 'subject' };
+  }
+  if (/^(?:change\s+date|new\s+date|שינוי\s+תאריך|שנה\s+תאריך|תאריך\s+חדש)$/i.test(text)) {
+    return { type: 'date' };
+  }
+  if (/^(?:change\s+time|new\s+time|שינוי\s+שעה|שינוי\s+זמן|שנה\s+שעה|שעה\s+חדשה|זמן\s+חדש)$/i.test(text)) {
+    return { type: 'time' };
+  }
+  return null;
+}
+
 function parseEventEditCommand(message) {
   const text = String(message || '').trim();
-  let match = text.match(/^(?:subject|title|נושא|כותרת)\s*:\s*(.+)$/i);
+  let match = text.match(/^(?:subject|title|change\s+subject|new\s+subject|נושא|כותרת|נושא\s+חדש|שינוי\s+נושא|שנה\s+נושא)\s*:\s*(.+)$/i);
   if (match) {
     const title = sanitizeText(match[1], 160);
     return title ? { type: 'subject', value: title } : null;
   }
 
-  match = text.match(/^(?:date|תאריך)\s*:\s*(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/i);
+  match = text.match(/^(?:date|change\s+date|new\s+date|תאריך|תאריך\s+חדש|שינוי\s+תאריך|שנה\s+תאריך)\s*:\s*(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/i);
   if (match) {
     const day = String(parseInt(match[1], 10)).padStart(2, '0');
     const month = String(parseInt(match[2], 10)).padStart(2, '0');
@@ -348,7 +441,7 @@ function parseEventEditCommand(message) {
   }
 
   match = text.match(
-    /^(?:time|שעה|זמן)\s*:\s*(?:(?:from|frim|מ(?:שעה)?)\s*)?(\d{1,2}(?::\d{2})?)\s*(?:to|עד|[-–])\s*(\d{1,2}(?::\d{2})?)$/i
+    /^(?:time|change\s+time|new\s+time|שעה|זמן|שעה\s+חדשה|זמן\s+חדש|שינוי\s+שעה|שינוי\s+זמן|שנה\s+שעה)\s*:\s*(?:(?:from|frim|מ(?:שעה)?)\s*)?(\d{1,2}(?::\d{2})?)\s*(?:to|עד|[-–])\s*(\d{1,2}(?::\d{2})?)$/i
   );
   if (match) {
     const startTime = normalizeClockTime(match[1]);
@@ -380,19 +473,37 @@ function eventToLocalParts(eventData) {
 }
 
 function isEventEditCommand(message) {
-  return /^(?:subject|title|נושא|כותרת|date|תאריך|time|שעה|זמן)\s*:/i.test(
+  return /^(?:subject|title|change\s+subject|new\s+subject|נושא|כותרת|נושא\s+חדש|שינוי\s+נושא|שנה\s+נושא|date|change\s+date|new\s+date|תאריך|תאריך\s+חדש|שינוי\s+תאריך|שנה\s+תאריך|time|change\s+time|new\s+time|שעה|זמן|שעה\s+חדשה|זמן\s+חדש|שינוי\s+שעה|שינוי\s+זמן|שנה\s+שעה)\s*:/i.test(
     String(message || '').trim()
   );
+}
+
+function pendingEventActiveMessage(eventData) {
+  return [
+    'יש אירוע שממתין לאישור או תיקון.',
+    '',
+    formatEventConfirmation(eventData),
+    '',
+    'כדי לשנות אותו צריך לשלוח תיקון בפורמט:',
+    'נושא חדש: פגישה עם אור והלני',
+    'תאריך חדש: 25/06/2026',
+    'שינוי שעה: מ 14:00 עד 15:30',
+    '',
+    'או לשלוח כן לאישור / בטל לביטול.'
+  ].join('\n');
 }
 
 function eventEditHelpMessage() {
   return [
     'אפשר לתקן את האירוע לפני השמירה:',
-    'subject: נושא חדש',
-    'date: 25/06/2026',
-    'time: from 14:00 to 15:30',
+    'נושא חדש: פגישה עם אור והלני',
+    'תאריך חדש: 25/06/2026',
+    'שינוי שעה: מ 14:00 עד 15:30',
     '',
-    'אפשר גם: נושא:, תאריך:, שעה: 14:00 עד 15:30'
+    'אפשר גם באנגלית:',
+    'subject: New subject',
+    'date: 25/06/2026',
+    'time: from 14:00 to 15:30'
   ].join('\n');
 }
 
@@ -575,9 +686,9 @@ function formatEventConfirmation(eventData) {
     'השב/י כן או YES לאישור, לא או CANCEL לביטול.',
     '',
     'לתיקון לפני השמירה:',
-    'subject: נושא חדש',
-    'date: 25/06/2026',
-    'time: from 14:00 to 15:30'
+    'נושא חדש: פגישה עם אור והלני',
+    'תאריך חדש: 25/06/2026',
+    'שינוי שעה: מ 14:00 עד 15:30'
   ].join('\n');
 }
 
@@ -1119,10 +1230,40 @@ function getPendingEvent(from) {
 
 function deletePendingEvent(from) {
   CacheService.getScriptCache().remove(pendingEventKey(from));
+  deletePendingEventEdit(from);
 }
 
 function pendingEventKey(from) {
   return `pending:${hashForLog(from)}`;
+}
+
+function storePendingEventEdit(from, editState) {
+  CacheService.getScriptCache().put(
+    pendingEventEditKey(from),
+    JSON.stringify(editState),
+    CONFIG.pendingEventTtlSeconds
+  );
+}
+
+function getPendingEventEdit(from) {
+  const value = CacheService.getScriptCache().get(pendingEventEditKey(from));
+  if (!value) {
+    return null;
+  }
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    deletePendingEventEdit(from);
+    return null;
+  }
+}
+
+function deletePendingEventEdit(from) {
+  CacheService.getScriptCache().remove(pendingEventEditKey(from));
+}
+
+function pendingEventEditKey(from) {
+  return `pendingEdit:${hashForLog(from)}`;
 }
 
 function storeContactWizard(from, wizard) {
